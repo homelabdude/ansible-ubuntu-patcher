@@ -1,0 +1,58 @@
+---
+- name: Patch Ubuntu hosts
+  hosts: "{{ target_hosts | default('ubuntu_hosts') }}"
+  become: true
+  serial: "{{ batch_size | default(0) }}"  # 0 = all at once; set to e.g. 5 for rolling
+
+  vars:
+    do_dist_upgrade: false   # override with -e do_dist_upgrade=true
+    do_autoremove: false     # override with -e do_autoremove=true
+    reboot_timeout: 600      # seconds to wait for hosts to come back up
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: true
+        cache_valid_time: 0  # always refresh
+
+    - name: Upgrade installed packages (safe-upgrade)
+      apt:
+        upgrade: safe
+        autoremove: false
+        autoclean: false
+      register: upgrade_result
+
+    - name: Dist-upgrade (install/remove packages as needed)
+      apt:
+        upgrade: dist
+        autoremove: false
+        autoclean: false
+      register: dist_upgrade_result
+      when: do_dist_upgrade | bool
+
+    - name: Autoremove unused packages
+      apt:
+        autoremove: true
+        purge: true
+      when: do_autoremove | bool
+
+    - name: Check if reboot is required
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_required_file
+
+    - name: Reboot if required (or forced)
+      reboot:
+        msg: "Reboot triggered by ansible-ubuntu-patcher"
+        reboot_timeout: "{{ reboot_timeout }}"
+        test_command: uptime
+      when: reboot_required_file.stat.exists or (force_reboot | default(false) | bool)
+
+    - name: Report patching summary
+      debug:
+        msg: >-
+          Host {{ inventory_hostname }}:
+          packages upgraded={{ upgrade_result.changed }},
+          dist-upgrade={{ (dist_upgrade_result.changed | default(false)) if do_dist_upgrade | bool else 'skipped' }},
+          autoremove={{ do_autoremove | bool }},
+          rebooted={{ reboot_required_file.stat.exists or (force_reboot | default(false) | bool) }}
