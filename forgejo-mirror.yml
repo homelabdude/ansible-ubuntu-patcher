@@ -6,14 +6,15 @@
 # missing, so schedule it to pick up new GitHub repos. It never changes or
 # deletes an existing Forgejo repo.
 #
-# Needs FORGEJO_URL, FORGEJO_TOKEN and GITHUB_TOKEN in the environment (see README).
+# Runs on the Forgejo host, like forgejo-upgrade.yml, but needs no sudo.
+# Needs FORGEJO_TOKEN and GITHUB_TOKEN in the environment of the machine running
+# Ansible, e.g. Semaphore (see README).
 - name: Mirror GitHub repos into Forgejo
-  hosts: localhost
-  connection: local
+  hosts: "{{ target_hosts | default('forgejo_hosts') }}"
   gather_facts: false
 
   vars:
-    forgejo_url: "{{ lookup('env', 'FORGEJO_URL') | regex_replace('/+$', '') }}"
+    forgejo_url: http://127.0.0.1:3000   # as seen from the Forgejo host
     forgejo_token: "{{ lookup('env', 'FORGEJO_TOKEN') }}"
     github_token: "{{ lookup('env', 'GITHUB_TOKEN') }}"
     github_api: https://api.github.com
@@ -26,10 +27,9 @@
     - name: Check settings are present
       assert:
         that:
-          - forgejo_url | length > 0
           - forgejo_token | length > 0
           - github_token | length > 0
-        fail_msg: Set FORGEJO_URL, FORGEJO_TOKEN and GITHUB_TOKEN.
+        fail_msg: Set FORGEJO_TOKEN and GITHUB_TOKEN.
         quiet: true
       no_log: true
 

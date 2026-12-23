@@ -128,20 +128,20 @@ Hosts without `/usr/local/bin/forgejo` are skipped, and hosts already on the tar
 
 Creates a Forgejo pull mirror for every GitHub repo you own. GitHub stays the primary; Forgejo pulls changes every hour, and mirrors are read-only there. The playbook only adds missing mirrors, so schedule it (e.g. daily) to pick up new repos. It never changes or deletes existing Forgejo repos.
 
-It runs on localhost and reads these from the environment (in Semaphore, use a variable group and store the tokens as secrets):
+It runs on the `forgejo_hosts` group, the same as `forgejo-upgrade.yml`, and needs no sudo. It reads these from the environment of the machine running Ansible (in Semaphore, use a variable group and store them as secrets):
 
 | Environment variable | Value |
 |---|---|
-| `FORGEJO_URL` | Base URL of your Forgejo instance |
 | `FORGEJO_TOKEN` | Forgejo token with `read:user` and `write:repository` |
 | `GITHUB_TOKEN` | Fine-grained GitHub token: all repositories, read-only **Contents** and **Metadata** |
 
 ```bash
-ansible-playbook -i localhost, forgejo-mirror.yml
+ansible-playbook -i inventory.ini forgejo-mirror.yml
 ```
 
 | Variable | Default | Description |
 |---|---|---|
+| `forgejo_url` | `http://127.0.0.1:3000` | Forgejo's address as seen from the Forgejo host |
 | `mirror_interval` | `1h0m0s` | How often Forgejo pulls (set when the mirror is created) |
 | `mirror_forks` | `true` | Include forks |
 | `mirror_exclude` | `[]` | Repo names to skip |
