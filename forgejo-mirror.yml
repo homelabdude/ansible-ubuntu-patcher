@@ -1,0 +1,116 @@
+---
+# Mirror every GitHub repo you own into Forgejo as a pull mirror.
+#
+# GitHub stays the primary: Forgejo pulls from it every mirror_interval, and
+# mirrors are read-only in Forgejo. This playbook only creates mirrors that are
+# missing, so schedule it to pick up new GitHub repos. It never changes or
+# deletes an existing Forgejo repo.
+#
+# Needs FORGEJO_URL, FORGEJO_TOKEN and GITHUB_TOKEN in the environment (see README).
+- name: Mirror GitHub repos into Forgejo
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    forgejo_url: "{{ lookup('env', 'FORGEJO_URL') | regex_replace('/+$', '') }}"
+    forgejo_token: "{{ lookup('env', 'FORGEJO_TOKEN') }}"
+    github_token: "{{ lookup('env', 'GITHUB_TOKEN') }}"
+    github_api: https://api.github.com
+    github_max_pages: 5          # 100 repos per page
+    mirror_interval: 1h0m0s      # Forgejo's default minimum is 10m
+    mirror_forks: true
+    mirror_exclude: []           # repo names to skip
+
+  tasks:
+    - name: Check settings are present
+      assert:
+        that:
+          - forgejo_url | length > 0
+          - forgejo_token | length > 0
+          - github_token | length > 0
+        fail_msg: Set FORGEJO_URL, FORGEJO_TOKEN and GITHUB_TOKEN.
+        quiet: true
+      no_log: true
+
+    - name: Look up the Forgejo user
+      uri:
+        url: "{{ forgejo_url }}/api/v1/user"
+        headers:
+          Authorization: "token {{ forgejo_token }}"
+      register: forgejo_user
+
+    - name: List GitHub repos
+      uri:
+        url: "{{ github_api }}/user/repos?affiliation=owner&per_page=100&page={{ item }}"
+        headers:
+          Authorization: "Bearer {{ github_token }}"
+          Accept: application/vnd.github+json
+      loop: "{{ range(1, github_max_pages | int + 1) | list }}"
+      register: github_pages
+      no_log: true   # output would include private repo details
+
+    - name: Select repos to mirror
+      set_fact:
+        forgejo_owner: "{{ forgejo_user.json.login }}"
+        github_repos: >-
+          {{ github_pages.results | map(attribute='json') | flatten
+             | rejectattr('name', 'in', mirror_exclude)
+             | rejectattr('fork', 'in', [] if (mirror_forks | bool) else [true])
+             | list }}
+      no_log: true
+
+    - name: Check which repos already exist in Forgejo
+      uri:
+        url: "{{ forgejo_url }}/api/v1/repos/{{ forgejo_owner }}/{{ item.name }}"
+        headers:
+          Authorization: "token {{ forgejo_token }}"
+        status_code: [200, 404]
+      loop: "{{ github_repos }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: existing
+      no_log: true
+
+    - name: Create missing mirrors
+      uri:
+        url: "{{ forgejo_url }}/api/v1/repos/migrate"
+        method: POST
+        headers:
+          Authorization: "token {{ forgejo_token }}"
+        body_format: json
+        # The GitHub token is only stored on mirrors of private repos.
+        body: >-
+          {{ {'service': 'git', 'mirror': true, 'mirror_interval': mirror_interval,
+              'clone_addr': item.item.clone_url, 'repo_owner': forgejo_owner,
+              'repo_name': item.item.name, 'private': item.item.private,
+              'description': item.item.description or ''}
+             | combine({'auth_username': 'oauth2', 'auth_password': github_token}
+                       if item.item.private else {}) }}
+        status_code: 201
+        timeout: 600   # Forgejo answers once the first clone has finished
+      loop: "{{ existing.results | selectattr('status', 'equalto', 404) | list }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      register: created
+      changed_when: created.status == 201
+      ignore_errors: true   # try every repo, then fail at the end
+      no_log: true
+
+    - name: Summary
+      vars:
+        found: "{{ existing.results | selectattr('status', 'equalto', 200) | list }}"
+        results: "{{ created.results | default([]) }}"
+      debug:
+        msg:
+          github_repos: "{{ github_repos | length }}"
+          already_mirrored: "{{ found | selectattr('json.mirror') | list | length }}"
+          created: "{{ results | rejectattr('failed') | map(attribute='item.item.name') | list }}"
+          skipped_same_name_but_not_a_mirror: "{{ found | rejectattr('json.mirror') | map(attribute='item.name') | list }}"
+
+    - name: Fail if any mirror could not be created
+      vars:
+        failures: "{{ created.results | default([]) | selectattr('failed') | list }}"
+      fail:
+        msg: "{% for f in failures %}{{ f.item.item.name }}: HTTP {{ f.status | default('?') }} {{ (f.json | default({})).message | default('') }}; {% endfor %}"
+      when: failures | length > 0

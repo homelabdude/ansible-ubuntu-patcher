@@ -123,3 +123,27 @@ Hosts without `/usr/local/bin/forgejo` are skipped, and hosts already on the tar
 | `forgejo_backup_keep` | `3` | Dumps to keep |
 | `forgejo_bin` / `forgejo_config` / `forgejo_work_dir` | `/usr/local/bin/forgejo` / `/etc/forgejo/app.ini` / `/var/lib/forgejo` | Install paths |
 | `forgejo_health_url` | `http://127.0.0.1:3000/api/healthz` | Health check endpoint |
+
+## GitHub mirrors (`forgejo-mirror.yml`)
+
+Creates a Forgejo pull mirror for every GitHub repo you own. GitHub stays the primary; Forgejo pulls changes every hour, and mirrors are read-only there. The playbook only adds missing mirrors, so schedule it (e.g. daily) to pick up new repos. It never changes or deletes existing Forgejo repos.
+
+It runs on localhost and reads these from the environment (in Semaphore, use a variable group and store the tokens as secrets):
+
+| Environment variable | Value |
+|---|---|
+| `FORGEJO_URL` | Base URL of your Forgejo instance |
+| `FORGEJO_TOKEN` | Forgejo token with `read:user` and `write:repository` |
+| `GITHUB_TOKEN` | Fine-grained GitHub token: all repositories, read-only **Contents** and **Metadata** |
+
+```bash
+ansible-playbook -i localhost, forgejo-mirror.yml
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `mirror_interval` | `1h0m0s` | How often Forgejo pulls (set when the mirror is created) |
+| `mirror_forks` | `true` | Include forks |
+| `mirror_exclude` | `[]` | Repo names to skip |
+
+Branches, tags and commits are mirrored; issues, pull requests, releases and wikis are not. Forgejo stores the GitHub token for private mirrors, so when it expires, update it in each private mirror's repository settings. Mirrors follow force-pushes and branch deletions on GitHub, so they are not a substitute for backups.
