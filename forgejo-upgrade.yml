@@ -1,0 +1,217 @@
+---
+# Upgrade a binary-installed Forgejo (/usr/local/bin/forgejo + systemd unit)
+# to the newest release on Codeberg.
+#
+# Safety:
+#   - stays on the installed major version unless forgejo_allow_major=true
+#   - verifies the download against the published SHA-256
+#   - takes a `forgejo dump` backup before touching anything
+#   - health-checks after the swap and rolls the binary back on failure
+#
+# Note: a rollback restores the old binary only. If a new version ran database
+# migrations before failing, restore the dump instead (see README).
+- name: Upgrade Forgejo
+  hosts: "{{ target_hosts | default('forgejo_hosts') }}"
+  become: true
+
+  vars:
+    forgejo_version: latest      # or pin, e.g. -e forgejo_version=15.0.3
+    forgejo_allow_major: false   # -e forgejo_allow_major=true to allow 15.x -> 16.x
+    forgejo_backup: true         # -e forgejo_backup=false to skip the dump
+    forgejo_backup_keep: 3       # number of dumps to keep
+    forgejo_bin: /usr/local/bin/forgejo
+    forgejo_config: /etc/forgejo/app.ini
+    forgejo_work_dir: /var/lib/forgejo
+    forgejo_user: forgejo
+    forgejo_service: forgejo
+    forgejo_arch: amd64
+    forgejo_health_url: http://127.0.0.1:3000/api/healthz
+    forgejo_backup_dir: /var/backups/forgejo
+    forgejo_release_api: https://codeberg.org/api/v1/repos/forgejo/forgejo/releases?limit=50
+    forgejo_download_base: https://codeberg.org/forgejo/forgejo/releases/download
+
+  tasks:
+    - name: Check Forgejo is installed
+      stat:
+        path: "{{ forgejo_bin }}"
+      register: forgejo_bin_stat
+
+    - name: Skip hosts without Forgejo
+      meta: end_host
+      when: not forgejo_bin_stat.stat.exists
+
+    - name: Get installed version
+      command: "{{ forgejo_bin }} --version"
+      register: forgejo_installed_raw
+      changed_when: false
+      check_mode: false   # read-only; run even in --check
+
+    - name: Parse installed version
+      set_fact:
+        forgejo_installed: "{{ forgejo_installed_raw.stdout | regex_search('version ([0-9]+\\.[0-9]+\\.[0-9]+)', '\\1') | first }}"
+
+    # Codeberg's "latest" endpoint can return a patch for an older LTS branch,
+    # so list releases and pick the highest stable version ourselves.
+    - name: Find newest stable release
+      shell: |
+        python3 - <<'PY'
+        import json, os, re, urllib.request
+        inst = tuple(int(x) for x in os.environ["INSTALLED"].split("."))
+        allow_major = os.environ["ALLOW_MAJOR"].lower() in ("true", "yes", "1")
+        req = urllib.request.Request(os.environ["API"], headers={"User-Agent": "ansible-forgejo-upgrade"})
+        releases = json.load(urllib.request.urlopen(req, timeout=30))
+        versions = []
+        for r in releases:
+            if r.get("draft") or r.get("prerelease"):
+                continue
+            m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", r.get("tag_name", ""))
+            if m:
+                versions.append(tuple(int(x) for x in m.groups()))
+        candidates = [v for v in versions if allow_major or v[0] == inst[0]]
+        print(".".join(map(str, max(candidates) if candidates else inst)))
+        PY
+      environment:
+        INSTALLED: "{{ forgejo_installed }}"
+        ALLOW_MAJOR: "{{ forgejo_allow_major }}"
+        API: "{{ forgejo_release_api }}"
+      register: forgejo_latest
+      changed_when: false
+      check_mode: false   # read-only; run even in --check
+      when: forgejo_version == 'latest'
+
+    - name: Decide target version
+      set_fact:
+        forgejo_target: "{{ forgejo_latest.stdout | trim if forgejo_version == 'latest' else forgejo_version | string }}"
+
+    - name: Refuse a pinned major upgrade unless allowed
+      fail:
+        msg: >-
+          Pinned version {{ forgejo_target }} is a different major than installed
+          {{ forgejo_installed }}. Read the release notes, then re-run with
+          -e forgejo_allow_major=true.
+      when:
+        - forgejo_target.split('.')[0] != forgejo_installed.split('.')[0]
+        - not (forgejo_allow_major | bool)
+
+    - name: Report versions
+      debug:
+        msg: "{{ inventory_hostname }}: installed {{ forgejo_installed }}, target {{ forgejo_target }}"
+
+    - name: Nothing to do
+      meta: end_host
+      when: forgejo_target is version(forgejo_installed, '<=')
+
+    - name: Download and verify new binary
+      get_url:
+        url: "{{ forgejo_download_base }}/v{{ forgejo_target }}/forgejo-{{ forgejo_target }}-linux-{{ forgejo_arch }}"
+        checksum: "sha256:{{ forgejo_download_base }}/v{{ forgejo_target }}/forgejo-{{ forgejo_target }}-linux-{{ forgejo_arch }}.sha256"
+        dest: "{{ forgejo_bin }}.new"
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Sanity-check new binary runs
+      command: "{{ forgejo_bin }}.new --version"
+      register: forgejo_new_version
+      changed_when: false
+      failed_when: forgejo_target not in forgejo_new_version.stdout
+
+    - name: Back up before upgrading
+      when: forgejo_backup | bool
+      block:
+        - name: Ensure backup directory exists
+          file:
+            path: "{{ forgejo_backup_dir }}"
+            state: directory
+            owner: "{{ forgejo_user }}"
+            group: "{{ forgejo_user }}"
+            mode: "0750"
+
+        # runuser instead of become_user avoids Ansible's unprivileged-become temp file issues
+        - name: Create forgejo dump
+          command:
+            argv:
+              - runuser
+              - -u
+              - "{{ forgejo_user }}"
+              - --
+              - "{{ forgejo_bin }}"
+              - dump
+              - --config
+              - "{{ forgejo_config }}"
+              - --work-path
+              - "{{ forgejo_work_dir }}"
+              - --file
+              - "{{ forgejo_backup_dir }}/forgejo-dump-{{ forgejo_installed }}-{{ now(fmt='%Y%m%d-%H%M%S') }}.zip"
+            chdir: "{{ forgejo_work_dir }}"
+
+        - name: Prune old dumps
+          shell: >-
+            ls -1t {{ forgejo_backup_dir }}/forgejo-dump-*.zip 2>/dev/null
+            | tail -n +{{ forgejo_backup_keep | int + 1 }} | xargs -r rm --
+          changed_when: false
+
+    - name: Swap binary with automatic rollback
+      block:
+        - name: Stop Forgejo
+          systemd:
+            name: "{{ forgejo_service }}"
+            state: stopped
+
+        - name: Keep previous binary
+          copy:
+            src: "{{ forgejo_bin }}"
+            dest: "{{ forgejo_bin }}.prev"
+            remote_src: true
+            mode: "0755"
+
+        - name: Install new binary
+          copy:
+            src: "{{ forgejo_bin }}.new"
+            dest: "{{ forgejo_bin }}"
+            remote_src: true
+            mode: "0755"
+
+        - name: Start Forgejo
+          systemd:
+            name: "{{ forgejo_service }}"
+            state: started
+
+        - name: Wait for Forgejo to report healthy
+          uri:
+            url: "{{ forgejo_health_url }}"
+            status_code: 200
+          register: forgejo_health
+          until: forgejo_health.status == 200
+          retries: 30
+          delay: 5
+
+      rescue:
+        - name: Restore previous binary
+          copy:
+            src: "{{ forgejo_bin }}.prev"
+            dest: "{{ forgejo_bin }}"
+            remote_src: true
+            mode: "0755"
+
+        - name: Restart Forgejo on previous binary
+          systemd:
+            name: "{{ forgejo_service }}"
+            state: restarted
+
+        - name: Fail loudly
+          fail:
+            msg: >-
+              Upgrade to {{ forgejo_target }} failed and the {{ forgejo_installed }}
+              binary was restored. If it still won't start, the database may have
+              been migrated: restore the latest dump in {{ forgejo_backup_dir }}.
+
+      always:
+        - name: Remove downloaded binary
+          file:
+            path: "{{ forgejo_bin }}.new"
+            state: absent
+
+    - name: Report upgrade summary
+      debug:
+        msg: "{{ inventory_hostname }}: Forgejo upgraded {{ forgejo_installed }} -> {{ forgejo_target }} (previous binary kept at {{ forgejo_bin }}.prev)"

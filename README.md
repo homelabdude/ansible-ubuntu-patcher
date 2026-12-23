@@ -83,3 +83,43 @@ ansible-vault edit host_vars/web1.yml
 | `reboot_timeout` | `600` | Seconds to wait for host to come back after reboot |
 | `batch_size` | `0` | Hosts to patch at once (`0` = all in parallel) |
 | `target_hosts` | `ubuntu_hosts` | Inventory group to target |
+
+## Forgejo upgrades (`forgejo-upgrade.yml`)
+
+Upgrades a binary-installed Forgejo (`/usr/local/bin/forgejo` + systemd unit) to the newest stable release on Codeberg. It:
+
+1. Finds the newest stable release **on the installed major version** (e.g. 15.0.2 → 15.0.14).
+2. Downloads the binary and verifies its SHA-256 against the published checksum.
+3. Takes a `forgejo dump` backup (keeps the last 3 in `/var/backups/forgejo`).
+4. Stops Forgejo, swaps the binary (old one kept as `forgejo.prev`), starts it and waits for `/api/healthz`.
+5. If the health check fails, restores the previous binary and fails the run.
+
+Add the Forgejo host(s) to a `forgejo_hosts` group in your inventory:
+```ini
+[forgejo_hosts]
+scm-ubuntu
+```
+
+```bash
+# Patch-level upgrade within the current major
+ansible-playbook -i inventory.ini forgejo-upgrade.yml
+
+# Major upgrade (read the release notes first: majors can include breaking changes and DB migrations)
+ansible-playbook -i inventory.ini forgejo-upgrade.yml -e forgejo_allow_major=true
+
+# Pin a specific version
+ansible-playbook -i inventory.ini forgejo-upgrade.yml -e forgejo_version=15.0.14
+```
+
+Hosts without `/usr/local/bin/forgejo` are skipped, and hosts already on the target version are a no-op, so it is safe to schedule.
+
+**Restoring a dump** (only needed if a major upgrade migrated the database and the old binary then won't start): see the Forgejo docs on `forgejo dump` / restore — unzip the dump, restore the database file/SQL and `data/`, and put back `app.ini`.
+
+| Variable | Default | Description |
+|---|---|---|
+| `forgejo_version` | `latest` | Target version, or `latest` (newest on current major) |
+| `forgejo_allow_major` | `false` | Allow moving to a new major version |
+| `forgejo_backup` | `true` | Take a `forgejo dump` before upgrading |
+| `forgejo_backup_keep` | `3` | Dumps to keep |
+| `forgejo_bin` / `forgejo_config` / `forgejo_work_dir` | `/usr/local/bin/forgejo` / `/etc/forgejo/app.ini` / `/var/lib/forgejo` | Install paths |
+| `forgejo_health_url` | `http://127.0.0.1:3000/api/healthz` | Health check endpoint |
